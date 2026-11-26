@@ -1,4 +1,4 @@
-"""FastAPI backend for the resume tailor.
+"""FastAPI backend for the resume tailor (full tailored resume + PDF).
 
 Run from the resume-tailor folder:
     uvicorn src.api:app --reload
@@ -7,7 +7,7 @@ Then open http://127.0.0.1:8000
 Endpoints
   POST /api/runs                 start a run (form: jd, optional resume PDF) -> {"run_id": ...}
   GET  /api/runs/{id}/stream     SSE: live progress, then the drafted bullets for review
-  POST /api/runs/{id}/review     send accept/edit/reject decisions -> approved bullets
+  POST /api/runs/{id}/review     send accept/edit/reject decisions -> tailored resume + PDF
   GET  /api/sample-jd            contents of data/jobs/jd.txt (for convenience)
   GET  /healthz                  health check (no password needed)
 
@@ -19,6 +19,7 @@ Optional: set APP_PASSWORD to put the whole app behind a password.
 """
 import base64
 import io
+import re
 import json
 import os
 import secrets
@@ -127,10 +128,19 @@ def describe(node: str, update: dict) -> dict:
     if node == "parse_jd":
         reqs = update.get("requirements", [])
         return {"node": node, "message": f"Found {len(reqs)} requirements", "requirements": reqs}
+    if node == "parse_resume":
+        resume = update.get("resume", {})
+        roles = len(resume.get("experience", [])) + len(resume.get("projects", []))
+        bullets = sum(len(e["bullets"]) for k in ("experience", "projects", "education") for e in resume.get(k, []))
+        return {"node": node, "message": f"Found {roles} roles and projects with {bullets} bullets"}
     if node == "retrieve":
-        return {"node": node, "message": f"Retrieved {len(update.get('evidence', {}))} evidence chunks"}
-    if node == "draft_bullets":
-        return {"node": node, "message": f"Drafted {len(update.get('bullets', []))} bullets"}
+        matched = len({b for ids in update.get("matches", {}).values() for b in ids})
+        return {"node": node, "message": f"Matched {matched} bullets to the job's requirements"}
+    if node == "tailor":
+        msg = f"Proposed {len(update.get('changes', []))} changes"
+        if update.get("flagged"):
+            msg += f" ({update['flagged']} dropped by fact-check guardrails)"
+        return {"node": node, "message": msg}
     return {"node": node, "message": ""}
 
 
@@ -204,10 +214,7 @@ def stream_run(run_id: str):
 
             state = graph.get_state(config)
             if state.next == ("human_review",):
-                yield sse("review", {
-                    "bullets": state.values["bullets"],
-                    "evidence": state.values["evidence"],
-                })
+                yield sse("review", {"changes": state.values["changes"]})
             else:
                 yield sse("failed", {"message": "Run is not waiting for review."})
         except Exception as exc:  # surface errors (bad API key, etc.) in the UI
@@ -226,14 +233,17 @@ def review_run(run_id: str, body: ReviewIn):
     state = graph.get_state(config)
     if state.next != ("human_review",):
         raise HTTPException(409, "Run is not waiting for review.")
-    if len(body.decisions) != len(state.values["bullets"]):
-        raise HTTPException(400, "Need exactly one decision per bullet.")
+    if len(body.decisions) != len(state.values["changes"]):
+        raise HTTPException(400, "Need exactly one decision per change.")
     if any(d.action == "edit" and not (d.text or "").strip() for d in body.decisions):
-        raise HTTPException(400, "Edited bullets can't be empty.")
+        raise HTTPException(400, "Edited text can't be empty.")
 
     result = graph.invoke(Command(resume=[d.model_dump() for d in body.decisions]), config)
     output_path = Path(result["output_path"])
-    markdown = output_path.read_text(encoding="utf-8")
+    pdf_bytes = output_path.read_bytes()
+    final = result["final_resume"]
+    name = re.sub(r"[^A-Za-z0-9]+", "_", final.get("name") or "").strip("_")
+    filename = f"{name}_Tailored_Resume.pdf" if name else "Tailored_Resume.pdf"
 
     # Privacy: once the review is saved, delete this run's resume text,
     # saved checkpoints, and output file from the server.
@@ -244,4 +254,10 @@ def review_run(run_id: str, body: ReviewIn):
     except Exception:
         pass  # older langgraph versions may not support delete_thread
 
-    return {"approved": result["approved"], "markdown": markdown}
+    return {
+        "resume": final,
+        "accepted": result["accepted"],
+        "total": len(state.values["changes"]),
+        "pdf_base64": base64.b64encode(pdf_bytes).decode(),
+        "filename": filename,
+    }

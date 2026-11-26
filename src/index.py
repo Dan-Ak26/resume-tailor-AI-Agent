@@ -1,71 +1,46 @@
-"""Build or load the LlamaIndex vector index over data/experience.
+"""LlamaIndex retrieval: match resume bullets to job requirements.
 
-Run directly to (re)build the index and test retrieval:
+Each resume bullet becomes its own node in a temporary, in-memory vector index
+(never saved to disk). For every job requirement we retrieve the closest bullets,
+which tells the agent which experience to emphasize and how to order bullets.
+
+Run directly to download the embedding model and test retrieval on the sample resume:
     python src/index.py
-Re-run it any time you edit files in data/experience.
 """
 from pathlib import Path
 
-from llama_index.core import (
-    Document,
-    Settings,
-    SimpleDirectoryReader,
-    StorageContext,
-    VectorStoreIndex,
-    load_index_from_storage,
-)
-from llama_index.core.node_parser import MarkdownNodeParser, SentenceSplitter
+from llama_index.core import Settings, VectorStoreIndex
+from llama_index.core.schema import TextNode
 from llama_index.embeddings.fastembed import FastEmbedEmbedding
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = ROOT / "data" / "experience"
-STORAGE_DIR = ROOT / "storage"
+SAMPLE_DIR = ROOT / "data" / "experience"
 
 # Free local embedding model via FastEmbed (ONNX, no PyTorch -> small Docker image).
 Settings.embed_model = FastEmbedEmbedding(model_name="BAAI/bge-small-en-v1.5")
-# LlamaIndex only does retrieval here; Claude is called through LangChain later.
+# LlamaIndex only does retrieval here; Claude is called through LangChain.
 Settings.llm = None
 
 
-def build_index(rebuild: bool = False) -> VectorStoreIndex:
-    """Load the saved index, or build it from data/experience."""
-    if STORAGE_DIR.exists() and not rebuild:
-        storage = StorageContext.from_defaults(persist_dir=str(STORAGE_DIR))
-        return load_index_from_storage(storage)
-
-    docs = SimpleDirectoryReader(str(DATA_DIR), required_exts=[".md"]).load_data()
-    # Split on markdown headings so each section (e.g. "LLM inference optimization")
-    # becomes its own retrievable chunk.
-    index = VectorStoreIndex.from_documents(docs, transformations=[MarkdownNodeParser()])
-    index.storage_context.persist(persist_dir=str(STORAGE_DIR))
-    print(f"Indexed {len(docs)} files -> {STORAGE_DIR}")
-    return index
+def sample_resume_text() -> str:
+    """The bundled sample resume (data/experience/*.md), used when no PDF is uploaded."""
+    return "\n\n".join(p.read_text(encoding="utf-8") for p in sorted(SAMPLE_DIR.glob("*.md")))
 
 
-def get_retriever(top_k: int = 5):
-    return build_index().as_retriever(similarity_top_k=top_k)
-
-
-def retriever_from_text(text: str, source: str = "resume.pdf", top_k: int = 3):
-    """Build a temporary in-memory index over an uploaded resume (never saved to disk).
-
-    Resumes from PDFs have no markdown headings, so split into small chunks
-    (a few bullets each) so retrieval can match individual accomplishments.
-    """
-    doc = Document(text=text, metadata={"file_name": source})
-    index = VectorStoreIndex.from_documents(
-        [doc], transformations=[SentenceSplitter(chunk_size=128, chunk_overlap=16)]
-    )
-    return index.as_retriever(similarity_top_k=top_k)
+def bullet_retriever(bullets: list[dict], top_k: int = 3):
+    """Build an in-memory index with one node per bullet: [{"id": "B1", "text": "..."}]."""
+    nodes = [TextNode(text=b["text"], id_=b["id"], metadata={"bullet_id": b["id"]}) for b in bullets]
+    index = VectorStoreIndex(nodes)
+    return index.as_retriever(similarity_top_k=min(top_k, max(len(nodes), 1)))
 
 
 if __name__ == "__main__":
-    build_index(rebuild=True)
-    retriever = get_retriever(top_k=3)
+    # Pull "- ..." lines from the sample files as test bullets
+    lines = [l.strip()[2:] for l in sample_resume_text().splitlines() if l.strip().startswith("- ")]
+    bullets = [{"id": f"B{i}", "text": t} for i, t in enumerate(lines, 1)]
+    retriever = bullet_retriever(bullets, top_k=3)
 
     query = "LLM inference optimization and latency reduction"
-    print(f"\nQuery: {query}\n")
+    print(f"Indexed {len(bullets)} bullets\nQuery: {query}\n")
     for hit in retriever.retrieve(query):
-        source = hit.node.metadata.get("file_name", "?")
-        snippet = hit.node.get_content()[:150].replace("\n", " ")
-        print(f"[{hit.score:.2f}] {source}: {snippet}...")
+        print(f"[{hit.score:.2f}] {hit.node.node_id}: {hit.node.get_content()[:120]}...")

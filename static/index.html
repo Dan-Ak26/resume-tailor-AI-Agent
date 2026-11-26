@@ -71,14 +71,27 @@
     border-radius: 999px; padding: 10px 18px; box-shadow: 0 6px 24px rgba(139, 92, 246, .35);
   }
   #refresh:hover { background: var(--accent-hover); }
-  #approved { padding-left: 20px; margin: 0; }
-  #approved li { margin-bottom: 6px; }
+  .section-label { font-size: 12px; letter-spacing: .04em; text-transform: uppercase; color: #a78bfa; margin: 0 0 6px; }
+  .text, .original { white-space: pre-line; }
+  .original { font-size: 13px; color: var(--muted); margin: 0 0 8px; }
+  .original b { font-weight: 600; color: #b8b0cc; }
+  .card.reject .original { color: var(--ink); }
+  .paper { background: #fff; color: #111; font-family: "Times New Roman", Times, serif; font-size: 14px; line-height: 1.35;
+           padding: 32px 36px; border-radius: 6px; margin-bottom: 4px; }
+  .paper h3 { text-align: center; font-size: 26px; margin: 0; }
+  .paper .contact { text-align: center; font-size: 12.5px; margin: 2px 0 10px; }
+  .paper h4 { font-size: 14.5px; text-transform: uppercase; border-bottom: 1px solid #111; margin: 14px 0 6px; padding-bottom: 1px; }
+  .paper .line { display: flex; justify-content: space-between; gap: 16px; }
+  .paper .line .r { white-space: nowrap; }
+  .paper .subline { font-style: italic; }
+  .paper ul { margin: 2px 0 8px; padding-left: 20px; }
+  .paper p { margin: 0 0 3px; }
 </style>
 </head>
 <body>
 <main>
   <h1>Resume <span>Tailor</span></h1>
-  <p class="sub">Upload your resume and paste a job description. Claude drafts tailored bullets from your experience, and you approve each one.</p>
+  <p class="sub">Upload your resume and paste a job description. Claude tailors your resume to the job, you approve every change, and you download the result as a PDF.</p>
 
   <section>
     <h2>1. Your resume &amp; job description</h2>
@@ -90,7 +103,7 @@
       <button class="link hidden" id="removeFile">Remove</button>
       <span class="meta" id="fileHint">No resume uploaded yet. The sample resume will be used.</span>
     </div>
-    <p class="meta privacy">Your resume and job description are sent to Claude (Anthropic) to draft bullets, and are deleted from this server after you save your review.</p>
+    <p class="meta privacy">Your resume and job description are sent to Claude (Anthropic) to tailor your resume, and are deleted from this server after you save your review.</p>
     <label class="field" for="jd">Job description</label>
     <textarea id="jd" maxlength="15000" placeholder="Paste any job posting here..."></textarea>
     <div class="row">
@@ -106,23 +119,23 @@
   </section>
 
   <section id="review" class="hidden">
-    <h2>3. Review bullets</h2>
-    <p class="meta">Hover an evidence tag to see the source text.</p>
+    <h2>3. Review changes</h2>
+    <p class="meta">Accept, edit, or keep the original for each change. Hover a source tag to see the original bullet it came from.</p>
     <div id="cards"></div>
     <div class="row">
-      <button class="primary" id="submit" disabled>Save approved bullets</button>
+      <button class="primary" id="submit" disabled>Build my resume</button>
       <span class="meta" id="counter"></span>
       <span class="error" id="reviewError"></span>
     </div>
   </section>
 
   <section id="result" class="hidden">
-    <h2>3. Approved bullets</h2>
-    <ul id="approved"></ul>
-    <div class="row">
-      <button id="copy">Copy bullets</button>
-      <button id="download">Download .md</button>
+    <h2>3. Your tailored resume</h2>
+    <div class="row" style="margin: 0 0 14px">
+      <button class="primary" id="download">Download PDF</button>
+      <span class="meta" id="resultMeta"></span>
     </div>
+    <div class="paper" id="preview"></div>
   </section>
 </main>
 
@@ -131,20 +144,22 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const STEPS = [
-  ["parse_jd", "Parse job description"],
-  ["retrieve", "Retrieve matching experience"],
-  ["draft_bullets", "Draft bullets with citations"],
+  ["parse_jd", "Read the job description"],
+  ["parse_resume", "Read your resume"],
+  ["retrieve", "Match your experience to the job"],
+  ["tailor", "Tailor your resume"],
   ["human_review", "Your review"],
 ];
-let runId = null, bullets = [], decisions = [], editors = [], approvedTexts = [], markdown = "";
-let resumeFile = null;   // the uploaded PDF, if any
+const ACTIONS = [["accept", "Accept"], ["edit", "Edit"], ["reject", "Keep original"]];
+let runId = null, changes = [], decisions = [], editors = [], pdfBlob = null, pdfName = "Tailored_Resume.pdf";
+let resumeFile = null;    // the uploaded PDF, if any
 let currentStream = null; // open EventSource, so "Start over" can close it
 const MAX_PDF_BYTES = 5 * 1024 * 1024;
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
   Object.assign(node, props);
-  node.append(...children);
+  node.append(...children.filter((c) => c !== null && c !== undefined && c !== ""));
   return node;
 }
 
@@ -203,30 +218,36 @@ async function start() {
         el("ul", { className: "reqs" }, ...d.requirements.map((r) => el("li", { textContent: r }))));
     }
   });
-  es.addEventListener("review", (e) => { es.close(); const d = JSON.parse(e.data); renderReview(d.bullets, d.evidence); });
+  es.addEventListener("review", (e) => { es.close(); renderReview(JSON.parse(e.data).changes); });
   es.addEventListener("failed", (e) => { es.close(); fail(JSON.parse(e.data).message); });
   es.onerror = () => { if (es.readyState !== EventSource.CLOSED) { es.close(); fail("Lost connection to the server."); } };
 }
 
-function renderReview(list, evidence) {
-  bullets = list;
+function renderReview(list) {
+  changes = list;
   decisions = list.map(() => null);
   editors = [];
 
   if (!list.length) {
-    $("cards").replaceChildren(el("p", { className: "meta", textContent: "No bullets were drafted. Add more detail to your experience files and try again." }));
+    $("cards").replaceChildren(el("p", { className: "meta",
+      textContent: "No changes were suggested. Your resume already fits this job well. Click Build my resume to download it." }));
   } else {
-    $("cards").replaceChildren(...list.map((b, i) => {
-      const text = el("p", { className: "text", textContent: b.text });
-      const editor = el("textarea", { className: "hidden", rows: 3, value: b.text });
+    $("cards").replaceChildren(...list.map((c, i) => {
+      const text = el("p", { className: "text", textContent: c.proposed });
+      const editor = el("textarea", { className: "hidden", rows: c.kind === "skills" ? 5 : 3, value: c.proposed });
       editors.push(editor);
+      const original = el("p", { className: "original" },
+        el("b", { textContent: "Original: " }), c.original || "(none on your resume)");
+      const why = el("p", { className: "why" }, el("b", { textContent: "Why this change: " }), c.rationale);
+      const chips = (c.sources || []).map((src) => el("span", {
+        className: "chip", textContent: `Source ${src.id}`, title: src.text }));
       const card = el("div", { className: "card" });
-      const buttons = ["accept", "edit", "reject"].map((action) => {
-        const btn = el("button", { textContent: action[0].toUpperCase() + action.slice(1) });
+      const buttons = ACTIONS.map(([action, label]) => {
+        const btn = el("button", { textContent: label });
         btn.onclick = () => {
           decisions[i] = action;
-          // Keep any edits when switching to Accept/Reject
-          if (action !== "edit") text.textContent = editor.value.trim() || b.text;
+          // Keep any edits when switching to Accept
+          if (action !== "edit") text.textContent = editor.value.trim() || c.proposed;
           card.className = "card " + action;
           text.classList.toggle("hidden", action === "edit");
           editor.classList.toggle("hidden", action !== "edit");
@@ -236,20 +257,13 @@ function renderReview(list, evidence) {
         };
         return btn;
       });
-      const chips = b.evidence_ids.map((id) => el("span", {
-        className: "chip",
-        textContent: `${id} · ${evidence[id]?.source ?? "?"}`,
-        title: evidence[id]?.text ?? "",
-      }));
-      const why = b.rationale
-        ? el("p", { className: "why" }, el("b", { textContent: "Why this bullet: " }), b.rationale)
-        : "";
-      card.append(
-        text, editor, why,
-        el("div", { className: "meta", textContent: "Covers: " + b.requirement }),
-        el("div", {}, ...chips),
+      card.append(...[
+        el("p", { className: "section-label", textContent: c.section }),
+        text, editor, original, why,
+        el("div", { className: "meta", textContent: "Targets: " + c.requirement }),
+        chips.length ? el("div", {}, ...chips) : null,
         el("div", { className: "row actions" }, ...buttons),
-      );
+      ].filter(Boolean));
       return card;
     }));
   }
@@ -261,23 +275,23 @@ function renderReview(list, evidence) {
 
 function updateCounter() {
   const done = decisions.filter(Boolean).length;
-  $("counter").textContent = `${done} of ${bullets.length} reviewed`;
-  $("submit").disabled = done < bullets.length;
+  $("counter").textContent = `${done} of ${changes.length} reviewed`;
+  $("submit").disabled = done < changes.length;
 }
 
 async function submit() {
-  // An accepted bullet whose text was changed is sent as an edit
+  // An accepted change whose text was edited is sent as an edit
   const payload = decisions.map((action, i) => {
     const edited = editors[i].value.trim();
-    const changed = edited !== bullets[i].text;
-    if (action === "edit" || (action === "accept" && changed)) return { action: "edit", text: edited };
+    if (action === "edit" || (action === "accept" && edited !== changes[i].proposed)) return { action: "edit", text: edited };
     return { action };
   });
   if (payload.some((d) => d.action === "edit" && !d.text)) {
-    $("reviewError").textContent = "Edited bullets can't be empty.";
+    $("reviewError").textContent = "Edited text can't be empty.";
     return;
   }
   $("submit").disabled = true;
+  $("submit").textContent = "Building your resume...";
   $("reviewError").textContent = "";
 
   try {
@@ -287,12 +301,14 @@ async function submit() {
       body: JSON.stringify({ decisions: payload }),
     });
     const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.detail || "Review failed.");
+    if (!res.ok) throw new Error(body.detail || "Could not build the resume.");
 
-    markStep("human_review", `${body.approved.length} of ${bullets.length} approved`);
-    approvedTexts = body.approved.map((b) => b.text);
-    markdown = body.markdown;
-    $("approved").replaceChildren(...approvedTexts.map((t) => el("li", { textContent: t })));
+    markStep("human_review", `${body.accepted} of ${body.total} changes applied`);
+    const bytes = Uint8Array.from(atob(body.pdf_base64), (ch) => ch.charCodeAt(0));
+    pdfBlob = new Blob([bytes], { type: "application/pdf" });
+    pdfName = body.filename;
+    $("resultMeta").textContent = `${body.accepted} of ${body.total} changes applied`;
+    renderPreview(body.resume);
     $("review").classList.add("hidden");
     $("result").classList.remove("hidden");
     $("start").disabled = false;
@@ -300,7 +316,31 @@ async function submit() {
   } catch (err) {
     $("reviewError").textContent = err.message;
     $("submit").disabled = false;
+  } finally {
+    $("submit").textContent = "Build my resume";
   }
+}
+
+// HTML preview that mirrors the PDF layout
+function renderPreview(r) {
+  const heading = (t) => el("h4", { textContent: t });
+  const entry = (e) => el("div", {},
+    el("div", { className: "line" }, el("b", { textContent: e.heading }), el("span", { className: "r", textContent: e.dates })),
+    (e.subheading || e.location) ? el("div", { className: "line subline" },
+      el("span", { textContent: e.subheading }), el("span", { className: "r", textContent: e.location })) : null,
+    e.bullets.length ? el("ul", {}, ...e.bullets.map((b) => el("li", { textContent: b.text }))) : null);
+
+  const parts = [el("h3", { textContent: r.name || "Your Name" })];
+  if (r.contact) parts.push(el("div", { className: "contact", textContent: r.contact }));
+  if (r.summary) parts.push(heading("Summary"), el("p", { textContent: r.summary }));
+  if (r.experience.length) parts.push(heading("Experience"), ...r.experience.map(entry));
+  if (r.projects.length) parts.push(heading("Projects"), ...r.projects.map(entry));
+  if (r.skills.length) parts.push(heading("Technical Skills"), ...r.skills.map((g) =>
+    el("p", {}, g.category ? el("b", { textContent: g.category + ": " }) : null, g.items.join(", "))));
+  if (r.education.length) parts.push(heading("Education"), ...r.education.map(entry));
+  if (r.certifications.length) parts.push(heading("Certifications"),
+    el("ul", {}, ...r.certifications.map((c) => el("li", { textContent: c }))));
+  $("preview").replaceChildren(...parts);
 }
 
 function setResumeFile(file) {
@@ -322,13 +362,13 @@ function setResumeFile(file) {
 
 function startOver() {
   if (currentStream) { currentStream.close(); currentStream = null; }
-  runId = null; bullets = []; decisions = []; editors = []; approvedTexts = []; markdown = "";
+  runId = null; changes = []; decisions = []; editors = []; pdfBlob = null;
   setResumeFile(null);
   $("jd").value = "";
-  ["startError", "reviewError"].forEach((id) => ($(id).textContent = ""));
+  ["startError", "reviewError", "resultMeta"].forEach((id) => ($(id).textContent = ""));
   ["progress", "review", "result"].forEach((id) => $(id).classList.add("hidden"));
   $("cards").replaceChildren();
-  $("approved").replaceChildren();
+  $("preview").replaceChildren();
   $("start").disabled = false;
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
@@ -345,15 +385,11 @@ $("loadSample").onclick = async () => {
   $("jd").value = body.jd || "";
   if (!body.jd) $("startError").textContent = "No sample job description is available.";
 };
-$("copy").onclick = async () => {
-  await navigator.clipboard.writeText(approvedTexts.map((t) => "- " + t).join("\n"));
-  $("copy").textContent = "Copied!";
-  setTimeout(() => ($("copy").textContent = "Copy bullets"), 1500);
-};
 $("download").onclick = () => {
-  const url = URL.createObjectURL(new Blob([markdown], { type: "text/markdown" }));
-  el("a", { href: url, download: "tailored_bullets.md" }).click();
-  URL.revokeObjectURL(url);
+  if (!pdfBlob) return;
+  const url = URL.createObjectURL(pdfBlob);
+  el("a", { href: url, download: pdfName }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 </script>
 </body>

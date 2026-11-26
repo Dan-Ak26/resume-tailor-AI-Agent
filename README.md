@@ -1,10 +1,10 @@
 # Resume Tailor AI Agent
 
-A human-in-the-loop AI agent that tailors resume bullets to a specific job description, using **only facts from your real experience**.
+A human-in-the-loop AI agent that tailors your **entire resume** to a specific job description, using **only facts from your real experience**, and gives you the result as a PDF.
 
 **Live demo:** https://resume-tailor-ai-agent.onrender.com
 
-Upload your resume (PDF) and paste a job posting → the agent extracts what the employer wants → retrieves matching evidence from your experience files → Claude drafts bullets that cite their sources → **you approve, edit, or reject each one** before anything is saved.
+Upload your resume (PDF) and paste a job posting → the agent extracts what the employer wants → reads your resume into sections → matches your bullets to the job → Claude proposes a tailored summary, rewritten bullets, and reordered skills, each with a reason → **you accept, edit, or keep the original for every change** → download the tailored resume as a PDF.
 
 Built with **LangGraph**, **LangChain**, **LlamaIndex**, the **Anthropic API (Claude)**, and **FastAPI** with **Server-Sent Events** for live progress.
 
@@ -13,16 +13,25 @@ Built with **LangGraph**, **LangChain**, **LlamaIndex**, the **Anthropic API (Cl
 ![Review screen](docs/review.png)
 -->
 
+## Features
+
+- **Upload your own resume (PDF)**, or try it with the built-in sample resume
+- **Full-resume tailoring:** a new professional summary, rewritten bullets, and reordered skills, with the most relevant bullets moved to the top of each role
+- **Live progress** streamed to the browser with Server-Sent Events
+- **"Why this change" explanations** and **source tags** on every proposed change, shown next to the original text
+- **Accept / edit / keep original** for each change; edits are kept when you accept
+- **Fact-check guardrails** drop rewrites that invent numbers or cite bullets that don't exist, and skills that weren't on the resume
+- **Download the tailored resume as a PDF** (with an on-page preview), and **Start over** with one click
+- **Public demo** protected by rate limits; uploaded resumes are deleted from the server after review
+
 ---
 
 ## Why this project
 
 Tailoring a resume for every application is slow, and generic AI rewriting tools tend to **invent** skills, numbers, and tools. This agent is designed around two ideas:
 
-1. **Grounding:** every drafted bullet must cite the evidence chunks it came from. Bullets without valid citations are dropped automatically.
-2. **Human control:** the workflow pauses before saving so a person reviews every bullet. Nothing reaches the final output without approval.
-
-In testing, when a job asked for tools that weren't in the experience files (e.g. Pinecone, Chroma), the agent skipped those requirements instead of fabricating experience.
+1. **Grounding:** every change must trace back to a real bullet on your resume. Rewrites that add numbers not in their source bullet, cite bullets that don't exist, or add skills that weren't listed are dropped automatically.
+2. **Human control:** the workflow pauses before building the resume so a person reviews every change. Nothing reaches the PDF without approval, and "keep original" is always an option.
 
 ---
 
@@ -32,31 +41,34 @@ In testing, when a job asked for tools that weren't in the experience files (e.g
 
 ```mermaid
 flowchart LR
-    A["parse_jd<br/>Claude extracts requirements"] --> B["retrieve<br/>LlamaIndex finds evidence"]
-    B --> C["draft_bullets<br/>Claude writes cited bullets"]
+    A["parse_jd<br/>Claude extracts requirements"] --> R["parse_resume<br/>Claude structures the resume"]
+    R --> B["retrieve<br/>LlamaIndex matches bullets"]
+    B --> C["tailor<br/>Claude proposes changes<br/>+ guardrails"]
     C --> D{{"human_review<br/>interrupt: graph pauses"}}
-    D -->|"accept / edit / reject"| E["finalize<br/>save approved bullets"]
+    D -->|"accept / edit / keep original"| E["finalize<br/>apply changes, build PDF"]
 ```
 
 | Node | What it does | Tech |
 |---|---|---|
-| `parse_jd` | Extracts the 5–8 key requirements from the job description as structured output | Claude via LangChain (`with_structured_output`) |
-| `retrieve` | Finds the experience chunks that best match each requirement | LlamaIndex vector index + local `bge-small-en-v1.5` embeddings (FastEmbed) |
-| `draft_bullets` | Writes tailored bullets, each citing evidence IDs; uncited bullets are filtered out | Claude via a LangChain prompt chain |
-| `human_review` | Pauses the graph and waits for human decisions | LangGraph `interrupt()` |
-| `finalize` | Writes approved bullets (with requirement + source file) to Markdown | Python |
+| `parse_jd` | Extracts the 5–8 key requirements from the job description | Claude via LangChain (`with_structured_output`) |
+| `parse_resume` | Turns the resume text into structured sections (contact, summary, experience, projects, education, skills, certifications), copying text verbatim; each bullet gets an ID | Claude via LangChain (structured output) |
+| `retrieve` | Builds an in-memory index with one node per bullet and finds the best-matching bullets for each requirement; scores also decide bullet order | LlamaIndex + local `bge-small-en-v1.5` embeddings (FastEmbed) |
+| `tailor` | Proposes a summary, bullet rewrites, and a skills order, each with a one-sentence rationale; guardrails drop rewrites with new numbers or invalid sources, and skills not on the resume | Claude via a LangChain prompt chain |
+| `human_review` | Pauses the graph and waits for a decision on every change | LangGraph `interrupt()` |
+| `finalize` | Applies approved changes, orders bullets by relevance, and renders the PDF | ReportLab |
 
 ### System
 
 ```mermaid
 flowchart LR
-    U["Browser<br/>HTML/JS UI"] -- "POST /api/runs" --> API["FastAPI"]
+    U["Browser<br/>HTML/JS UI"] -- "POST /api/runs<br/>(job description + resume PDF)" --> API["FastAPI"]
     API -- "SSE: live progress" --> U
     U -- "POST /api/runs/{id}/review" --> API
     API --> G["LangGraph agent"]
     G --> C["Claude API"]
     G --> L["LlamaIndex<br/>vector index"]
     G --> S[("SQLite<br/>checkpointer")]
+    G --> P["ReportLab<br/>PDF"]
 ```
 
 ### How human-in-the-loop works
@@ -75,7 +87,7 @@ flowchart LR
 | Orchestration | LangGraph (state graph, `interrupt`, SQLite checkpointer) |
 | LLM framework | LangChain (`ChatAnthropic`, prompt templates, structured output) |
 | Retrieval | LlamaIndex (`VectorStoreIndex`, Markdown node parser) + FastEmbed (ONNX) embeddings |
-| Backend | FastAPI, Server-Sent Events (streaming progress) |
+| Backend | FastAPI, Server-Sent Events (streaming progress), pypdf (reading PDFs), ReportLab (writing PDFs) |
 | Frontend | Plain HTML/CSS/JavaScript (`EventSource` for SSE) |
 | Deployment | Docker, Render |
 
@@ -86,14 +98,15 @@ flowchart LR
 ```
 resume-tailor/
 ├── src/
-│   ├── index.py        # LlamaIndex: build/load the vector index over data/experience
+│   ├── index.py        # LlamaIndex: per-bullet vector index for retrieval
 │   ├── graph.py        # LangGraph workflow (nodes, prompts, guardrails, checkpointer)
+│   ├── resume_pdf.py   # Renders the tailored resume to PDF
 │   └── api.py          # FastAPI backend + SSE streaming
 ├── static/
-│   └── index.html      # Web UI: paste JD, live progress, review cards
+│   └── index.html      # Web UI: upload, live progress, review cards, resume preview + PDF download
 ├── data/
-│   ├── experience/     # One Markdown file per job, project, skills, education
-│   └── jobs/jd.txt     # A target job description
+│   ├── experience/     # Sample resume: one Markdown file per job, project, skills, education
+│   └── jobs/jd.txt     # Sample job description
 ├── main.py             # CLI version of the review flow
 ├── test_graph.py       # End-to-end smoke test (scripted human decisions)
 ├── setup_data.py       # Generates the experience files
@@ -127,20 +140,15 @@ Copy `.env.example` to `.env` and add your key:
 ANTHROPIC_API_KEY=sk-ant-...
 ```
 
-### Add your experience
+### Your resume
 
-In the web app, anyone can **upload a resume PDF**: its text is extracted with `pypdf` and indexed in memory for that run only. Without an upload, the app falls back to the files below.
+In the web app, **upload your resume as a PDF**: its text is extracted with `pypdf` and used for that run only. Without an upload, the app uses the sample resume in `data/experience/`.
 
-
-Replace the files in `data/experience/` with your own: one Markdown file per job or project. Use `#`/`##` headings for each role or accomplishment and include concrete details (tools, scale, metrics). The agent can only use what's in these files.
-
-Then build the index:
+To warm up the embedding model and test retrieval on the sample resume:
 
 ```bash
 python src/index.py
 ```
-
-Re-run this whenever you edit your experience files.
 
 ### Run the web app
 
@@ -148,12 +156,12 @@ Re-run this whenever you edit your experience files.
 uvicorn src.api:app --reload
 ```
 
-Open **http://127.0.0.1:8000**, paste a job description, and click **Tailor my resume**.
+Open **http://127.0.0.1:8000**, upload your resume (optional), paste a job description, click **Tailor my resume**, review each change, then **Download PDF**.
 
 ### Or use the CLI
 
 ```bash
-python main.py   # reads data/jobs/jd.txt, review bullets in the terminal
+python main.py   # tailors the sample resume to data/jobs/jd.txt; review in the terminal, saves a PDF
 ```
 
 ### Run with Docker
@@ -184,7 +192,7 @@ Uploaded resumes, checkpoints, and output files are deleted from the server afte
 python test_graph.py
 ```
 
-Runs the full graph, pauses at review, resumes with scripted decisions (accept / edit / reject), and checks that the output reflects them.
+Runs the full graph, pauses at review, resumes with scripted decisions (accept / edit / keep original), and checks that the tailored resume and PDF reflect them.
 
 ---
 
@@ -193,8 +201,8 @@ Runs the full graph, pauses at review, resumes with scripted decisions (accept /
 | Method | Endpoint | Description |
 |---|---|---|
 | `POST` | `/api/runs` | Start a run. Multipart form: `jd` (text) and optional `resume` (PDF, ≤ 5 MB) → `{"run_id": "..."}` |
-| `GET` | `/api/runs/{run_id}/stream` | SSE stream: `progress` events per node, then a `review` event with drafted bullets |
-| `POST` | `/api/runs/{run_id}/review` | Body: `{"decisions": [{"action": "accept" \| "edit" \| "reject", "text": "..."}]}` → approved bullets |
+| `GET` | `/api/runs/{run_id}/stream` | SSE stream: `progress` events per node, then a `review` event with the proposed changes |
+| `POST` | `/api/runs/{run_id}/review` | Body: `{"decisions": [{"action": "accept" \| "edit" \| "reject", "text": "..."}]}` (`reject` keeps the original) → tailored resume JSON + PDF (base64) |
 | `GET` | `/api/sample-jd` | Returns `data/jobs/jd.txt` |
 | `GET` | `/healthz` | Health check |
 
@@ -206,7 +214,8 @@ Interactive docs are at **http://127.0.0.1:8000/docs**.
 
 - [ ] Swap the in-memory vector store for **Chroma** or **pgvector**
 - [ ] Evaluation suite: grounding rate, duplicate rate, and acceptance rate across multiple job postings
-- [ ] Export a full tailored resume (`.docx` / PDF)
+- [x] Export the full tailored resume as a PDF
+- [ ] Export to `.docx`
 - [x] Dockerfile and deployment to Render
 - [x] Rate limiting and input size caps for the public demo
 
